@@ -1,0 +1,15 @@
+{
+  "object": "page",
+  "entry": [{
+    "id": "1234567890",
+    "changes": [{
+      "field": "comments",
+      "value": {
+        "id": "1800cmtid1",
+        "text": "+",
+        "from": {"id": "user_abc"},
+        "media": {"id": "1790media123"}
+      }
+    }]
+  }]
+}

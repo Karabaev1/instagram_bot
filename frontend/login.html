@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Admin Login — IG Auto-Reply</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-gradient-to-br from-gray-100 to-white flex items-center justify-center">
+
+  <div class="w-full max-w-md p-8 bg-white rounded-2xl shadow-lg">
+    <h1 class="text-2xl font-bold mb-4 text-center">IG Auto-Reply — Admin login</h1>
+    <p class="text-sm text-gray-500 text-center mb-6">Super-admin bilan tizimga kiring</p>
+
+    <div id="msg" class="text-sm mb-4 text-center"></div>
+
+    <label class="block text-sm font-medium text-gray-700">Username</label>
+    <input id="inpUser" class="mt-1 block w-full px-4 py-2 border rounded-lg" placeholder="admin" />
+
+    <label class="block text-sm font-medium text-gray-700 mt-4">Password</label>
+    <input id="inpPass" type="password" class="mt-1 block w-full px-4 py-2 border rounded-lg" placeholder="●●●●●●" />
+
+    <div class="flex items-center justify-between mt-6">
+      <button id="btnLogin" class="px-4 py-2 rounded-lg bg-black text-white hover:bg-gray-800">Kirish</button>
+      <button id="btnGotoChange" class="text-sm text-gray-600 hover:text-black">Parolni o'zgartirish</button>
+    </div>
+
+    <hr class="my-6" />
+    <div class="text-xs text-gray-500 text-center">
+      Agar super-admin hali yaratilmagan bo'lsa, terminal yoki curl orqali uni yarating.<br>
+      <code>POST /admin/auth/register-super</code>
+    </div>
+  </div>
+
+  <script>
+    const base = localStorage.getItem('ig_base_url') || 'http://127.0.0.1:8000';
+    const outMsg = (t, c) => {
+      const el = document.getElementById('msg');
+      el.textContent = t;
+      el.style.color = c || 'red';
+    };
+    async function api(path, opts={}) {
+      const base = localStorage.getItem(LS.baseUrl) || '';
+      const token = localStorage.getItem('ig_jwt') || '';
+      // prefer JWT; fallback to X-API-Key (dev)
+      const headers = Object.assign({}, opts.headers || {});
+      if (token) {
+      headers['Authorization'] = 'Bearer ' + token;
+    }  else {
+      const key = localStorage.getItem(LS.adminKey) || '';
+      if (key) headers['X-API-Key'] = key;
+    }
+    const res = await fetch(base + path, Object.assign({}, opts, { headers }));
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try { const j = await res.json(); msg += `\n${JSON.stringify(j)}` } catch {}
+      throw new Error(msg);
+    }
+    const ct = res.headers.get('content-type')||'';
+    if (ct.includes('application/json')) return res.json();
+    return res.text();
+  }
+
+    async function login() {
+      const u = document.getElementById('inpUser').value.trim();
+      const p = document.getElementById('inpPass').value;
+      outMsg('');
+      if (!u || !p) return outMsg('⚠️ Username va parol kiritilishi kerak');
+
+      try {
+        const res = await fetch(base + '/admin/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: u, password: p })
+        });
+
+        if (!res.ok) {
+          const t = await res.text();
+          throw new Error(t);
+        }
+
+        const j = await res.json();
+        if (!j.access_token) throw new Error('Token olinmadi');
+
+        // tokenni localStorage'ga saqlaymiz
+        localStorage.setItem('ig_jwt', j.access_token);
+
+        outMsg('✅ Muvaffaqiyatli kirdingiz!', 'green');
+        setTimeout(() => {
+          window.location.href = base + '/admin-ui/admin.html';
+        }, 1000);
+      } catch (e) {
+        console.error(e);
+        outMsg('❌ Login xato: ' + e.message);
+      }
+    }
+
+    document.getElementById('btnLogin').addEventListener('click', login);
+    document.getElementById('inpPass').addEventListener('keydown', e => {
+      if (e.key === 'Enter') login();
+    });
+
+    document.getElementById('btnGotoChange').addEventListener('click', () => {
+      alert('Parol o‘zgartirish moduli keyingi bosqichda qo‘shiladi.');
+    });
+  </script>
+</body>
+</html>

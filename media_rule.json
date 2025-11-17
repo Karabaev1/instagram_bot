@@ -1,0 +1,16 @@
+{
+  "client_id": 1,
+  "ig_media_id": "1790media123",
+  "comment_reply_follower": "✅ Sizga DM yubordik!",
+  "comment_reply_nonfollower": "⚠️ Obuna bo‘lmadingiz.",
+  "dm_template_follower": "Bu yerda va’da qilingan link 👉 https://example.com",
+  "dm_template_nonfollower": "Follow + START yuboring",
+  "keywords": [
+    {
+      "keyword": "+",
+      "comment_reply_follower": "✅ Qabul! DMda START yozing.",
+      "comment_reply_nonfollower": "⚠️ Avval follow qiling va START yozing.",
+      "dm_template_follower": "https://example.com/+"
+    }
+  ]
+}

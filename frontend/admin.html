@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IG Auto-Reply Admin Dashboard</title>
+  <!-- Tailwind via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .card { @apply bg-white shadow-md rounded-2xl p-5; }
+    .btn  { @apply px-4 py-2 rounded-xl shadow text-sm font-medium; }
+    .btn-primary { @apply bg-black text-white hover:bg-gray-800; }
+    .btn-ghost   { @apply hover:bg-gray-100; }
+    .input { @apply border rounded-xl px-3 py-2 w-full outline-none focus:ring-2 focus:ring-black/30; }
+    .label { @apply text-sm font-medium text-gray-700; }
+    .tag   { @apply inline-flex items-center text-xs px-2 py-1 rounded-full bg-gray-100; }
+    .pill  { @apply inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded-full; }
+    .table { @apply w-full text-sm; }
+    .table th { @apply text-left text-gray-500 font-semibold pb-2; }
+    .table td { @apply py-2 align-top; }
+    .divider { @apply h-px bg-gray-200 my-4; }
+    .tab { @apply px-3 py-2 rounded-xl text-sm font-medium cursor-pointer; }
+    .tab-active { @apply bg-black text-white; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+  </style>
+</head>
+<body class="min-h-screen bg-gray-50">
+  <header class="sticky top-0 z-10 bg-white/70 backdrop-blur border-b">
+    <div class="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between">
+      <div class="font-semibold">📬 IG Auto-Reply Admin</div>
+      <div class="flex items-center gap-2 text-xs text-gray-500" id="statusBar"></div>
+    </div>
+  </header>
+
+  <main class="max-w-6xl mx-auto px-4 py-6 space-y-6">
+    <!-- Settings / Login Card -->
+    <section class="card">
+      <div class="flex items-center justify-between">
+        <h2 class="text-lg font-semibold">🔐 Ulanish sozlamalari</h2>
+        <button class="btn btn-ghost" id="btnResetSettings">Reset</button>
+      </div>
+      <div class="grid md:grid-cols-3 gap-4 mt-4">
+        <div>
+          <label class="label">API Base URL</label>
+          <input id="inpBaseUrl" class="input" placeholder="http://127.0.0.1:8000" />
+          <p class="text-xs text-gray-500 mt-1">FastAPI backend manzili</p>
+        </div>
+        <div>
+          <label class="label">Admin API Key (X-API-Key)</label>
+          <input id="inpAdminKey" class="input" placeholder="dev-admin-key" />
+          <p class="text-xs text-gray-500 mt-1">.env → ADMIN_API_KEY</p>
+        </div>
+        <div>
+          <label class="label">Webhook App Secret (HMAC)</label>
+          <input id="inpWebhookSecret" class="input" placeholder="test-secret-key" />
+          <p class="text-xs text-gray-500 mt-1">.env → WEBHOOK_APP_SECRET</p>
+        </div>
+      </div>
+      <div class="mt-4 flex items-center gap-2">
+        <button class="btn btn-primary" id="btnSaveSettings">Saqlash</button>
+        <span id="settingsToast" class="text-sm text-gray-500"></span>
+      </div>
+    </section>
+
+    <!-- Tabs -->
+    <nav class="flex items-center gap-2">
+      <button class="tab tab-active" data-tab="clients">👤 Clients</button>
+      <button class="tab" data-tab="rules">🧩 Media Rules</button>
+      <button class="tab" data-tab="webhook">🛰️ Webhook Tester</button>
+    </nav>
+
+    <!-- Clients Tab -->
+    <section id="tab-clients" class="card">
+      <h3 class="text-base font-semibold mb-3">👤 Clients</h3>
+      <div class="grid md:grid-cols-2 gap-6">
+        <div>
+          <h4 class="font-medium mb-2">Yaratish</h4>
+          <div class="grid gap-3">
+            <div>
+              <label class="label">Name</label>
+              <input id="clName" class="input" placeholder="Client A" />
+            </div>
+            <div>
+              <label class="label">API Key (client)</label>
+              <input id="clApiKey" class="input" placeholder="client-a" />
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="label">IG User ID</label>
+                <input id="clIgUser" class="input" placeholder="1784..." />
+              </div>
+              <div>
+                <label class="label">Page ID</label>
+                <input id="clPageId" class="input" placeholder="1234567890" />
+              </div>
+            </div>
+            <button class="btn btn-primary" id="btnCreateClient">Client yaratish</button>
+            <div id="clMsg" class="text-sm"></div>
+          </div>
+        </div>
+        <div>
+          <h4 class="font-medium mb-2">Roʻyxat</h4>
+          <div class="overflow-x-auto">
+            <table class="table">
+              <thead>
+                <tr><th>ID</th><th>Name</th><th>Page ID</th><th>Active</th></tr>
+              </thead>
+              <tbody id="clientsTbody"></tbody>
+            </table>
+          </div>
+          <div class="mt-3 flex items-center gap-2">
+            <button class="btn btn-ghost" id="btnReloadClients">Reload</button>
+            <span class="text-xs text-gray-500">GET /admin/clients</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Rules Tab -->
+    <section id="tab-rules" class="card hidden">
+      <h3 class="text-base font-semibold mb-3">🧩 Media Rules</h3>
+      <div class="grid md:grid-cols-2 gap-6">
+        <div>
+          <h4 class="font-medium mb-2">Yaratish / Yangilash</h4>
+          <div class="grid gap-3">
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="label">Client ID</label>
+                <input id="mrClientId" class="input" type="number" placeholder="1" />
+              </div>
+              <div>
+                <label class="label">IG Media ID</label>
+                <input id="mrMediaId" class="input" placeholder="1790media123" />
+              </div>
+            </div>
+            <div class="grid md:grid-cols-2 gap-3">
+              <div>
+                <label class="label">Comment reply (Follower)</label>
+                <input id="mrCRFollower" class="input" placeholder="✅ Sizga DM yubordik!" />
+              </div>
+              <div>
+                <label class="label">Comment reply (Non-Follower)</label>
+                <input id="mrCRNonFollower" class="input" placeholder="⚠️ Obuna bo‘lmadingiz." />
+              </div>
+            </div>
+            <div class="grid md:grid-cols-2 gap-3">
+              <div>
+                <label class="label">DM template (Follower)</label>
+                <input id="mrDMFollower" class="input" placeholder="https://example.com" />
+              </div>
+              <div>
+                <label class="label">DM template (Non-Follower)</label>
+                <input id="mrDMNonFollower" class="input" placeholder="Follow + START yuboring" />
+              </div>
+            </div>
+
+            <div>
+              <div class="flex items-center justify-between">
+                <label class="label">Keywordlar</label>
+                <button class="btn btn-ghost" id="btnAddKeyword">+ Add keyword</button>
+              </div>
+              <div id="keywordsBox" class="space-y-2"></div>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button class="btn btn-primary" id="btnCreateRule">Create</button>
+              <button class="btn btn-ghost" id="btnClearRuleForm">Clear form</button>
+              <span id="mrMsg" class="text-sm"></span>
+            </div>
+          </div>
+        </div>
+        <div>
+          <h4 class="font-medium mb-2">Roʻyxat (Client ID bo‘yicha)</h4>
+          <div class="flex items-center gap-2 mb-2">
+            <input id="fltClientId" class="input w-40" placeholder="Client ID (1)" />
+            <button class="btn btn-ghost" id="btnLoadRules">Load</button>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="table">
+              <thead>
+                <tr><th>ID</th><th>Media</th><th>Follower / Non</th><th>DMs</th><th>Keywords</th><th></th></tr>
+              </thead>
+              <tbody id="rulesTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Webhook Tester Tab -->
+    <section id="tab-webhook" class="card hidden">
+      <h3 class="text-base font-semibold mb-3">🛰️ Webhook Tester</h3>
+      <p class="text-sm text-gray-600 mb-3">POST /webhook ga JSON yuborib, brauzerda HMAC (X-Hub-Signature-256) hisoblash.</p>
+      <div class="grid md:grid-cols-2 gap-6">
+        <div class="grid gap-3">
+          <label class="label">Payload (JSON)</label>
+          <textarea id="whPayload" class="input mono h-64" spellcheck="false"></textarea>
+          <div class="text-xs text-gray-500">HMAC sha256 = <span id="sigPreview" class="mono"></span></div>
+          <div class="flex items-center gap-2">
+            <button class="btn btn-primary" id="btnSendWebhook">Send</button>
+            <button class="btn btn-ghost" id="btnLoadSample">Load sample</button>
+          </div>
+        </div>
+        <div>
+          <label class="label">Natija</label>
+          <pre id="whResult" class="bg-gray-900 text-gray-100 p-3 rounded-xl text-xs overflow-auto h-72"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // ---- Local storage based settings ----
+    const LS = {
+      baseUrl: 'ig_base_url',
+      adminKey: 'ig_admin_key',
+      whSecret: 'ig_wh_secret'
+    };
+
+    const el = id => document.getElementById(id);
+
+    function loadSettings() {
+      el('inpBaseUrl').value = localStorage.getItem(LS.baseUrl) || 'http://127.0.0.1:8000';
+      el('inpAdminKey').value = localStorage.getItem(LS.adminKey) || 'dev-admin-key';
+      el('inpWebhookSecret').value = localStorage.getItem(LS.whSecret) || 'test-secret-key';
+      updateStatusBar();
+    }
+
+    function saveSettings() {
+      localStorage.setItem(LS.baseUrl, el('inpBaseUrl').value.trim());
+      localStorage.setItem(LS.adminKey, el('inpAdminKey').value.trim());
+      localStorage.setItem(LS.whSecret, el('inpWebhookSecret').value.trim());
+      el('settingsToast').textContent = '✅ Saqlandi';
+      setTimeout(()=> el('settingsToast').textContent = '', 1500);
+      updateStatusBar();
+    }
+
+    function resetSettings() {
+      localStorage.removeItem(LS.baseUrl);
+      localStorage.removeItem(LS.adminKey);
+      localStorage.removeItem(LS.whSecret);
+      loadSettings();
+    }
+
+    function statusPill(text) {
+      return `<span class="pill bg-gray-100"><span class="text-gray-500">${text}</span></span>`
+    }
+
+    function updateStatusBar() {
+      const base = localStorage.getItem(LS.baseUrl) || '—';
+      const key = localStorage.getItem(LS.adminKey) ? 'set' : '—';
+      const wh  = localStorage.getItem(LS.whSecret) ? 'set' : '—';
+      el('statusBar').innerHTML = `${statusPill('API: '+base)} ${statusPill('AdminKey: '+key)} ${statusPill('WebhookSecret: '+wh)}`;
+    }
+
+    // ---- Basic fetch helper ----
+    async function api(path, opts={}) {
+      const base = localStorage.getItem(LS.baseUrl) || '';
+      const key  = localStorage.getItem(LS.adminKey) || '';
+      const headers = Object.assign({ 'X-API-Key': key }, opts.headers || {});
+      const res = await fetch(base + path, Object.assign({}, opts, { headers }));
+      if (!res.ok) {
+        let msg = `${res.status} ${res.statusText}`;
+        try { const j = await res.json(); msg += `\n${JSON.stringify(j)}` } catch {}
+        throw new Error(msg);
+      }
+      const ct = res.headers.get('content-type')||'';
+      if (ct.includes('application/json')) return res.json();
+      return res.text();
+    }
+
+    // ---- Clients ----
+    async function loadClients() {
+      const tbody = el('clientsTbody');
+      tbody.innerHTML = '<tr><td colspan="4" class="text-gray-400">Yuklanmoqda...</td></tr>';
+      try {
+        const list = await api('/admin/clients');
+        tbody.innerHTML = list.map(c => `
+          <tr>
+            <td class="text-gray-500">${c.id}</td>
+            <td>${c.name}</td>
+            <td><span class="tag">${c.page_id||'—'}</span></td>
+            <td>${c.is_active? '✅' : '⛔️'}</td>
+          </tr>
+        `).join('');
+      } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="4" class="text-red-600">${e.message}</td></tr>`;
+      }
+    }
+
+    async function createClient() {
+      const name = el('clName').value.trim();
+      const apiKey = el('clApiKey').value.trim();
+      const igUser = el('clIgUser').value.trim() || null;
+      const pageId = el('clPageId').value.trim() || null;
+      const msg = el('clMsg');
+      msg.textContent = '';
+      try {
+        await api('/admin/clients', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, api_key: apiKey, ig_user_id: igUser, page_id: pageId })
+        });
+        msg.className = 'text-sm text-green-600';
+        msg.textContent = '✅ Yaratildi';
+        await loadClients();
+      } catch (e) {
+        msg.className = 'text-sm text-red-600';
+        msg.textContent = e.message;
+      }
+    }
+
+    // ---- Media Rules ----
+    function keywordRow(data={}) {
+      const id = 'kw_' + Math.random().toString(36).slice(2,7);
+      return `
+        <div class="grid gap-2 p-3 bg-gray-50 rounded-xl" data-row="${id}">
+          <div class="grid md:grid-cols-5 gap-2">
+            <input class="input md:col-span-1" placeholder="keyword (e.g. +)" data-k="keyword" value="${(data.keyword||'').replace(/\"/g,'&quot;')}">
+            <input class="input md:col-span-2" placeholder="comment (follower)" data-k="comment_reply_follower" value="${data.comment_reply_follower||''}">
+            <input class="input md:col-span-2" placeholder="comment (non-follower)" data-k="comment_reply_nonfollower" value="${data.comment_reply_nonfollower||''}">
+          </div>
+          <div class="grid md:grid-cols-3 gap-2">
+            <input class="input" placeholder="dm template (follower)" data-k="dm_template_follower" value="${data.dm_template_follower||''}">
+            <input class="input" placeholder="dm template (non-follower)" data-k="dm_template_nonfollower" value="${data.dm_template_nonfollower||''}">
+            <div class="flex items-center justify-end"><button class="btn btn-ghost" onclick="this.closest('[data-row]').remove()">Delete</button></div>
+          </div>
+        </div>`;
+    }
+
+    function gatherKeywords() {
+      const box = el('keywordsBox');
+      const rows = Array.from(box.querySelectorAll('[data-row]'));
+      return rows.map(r => {
+        const get = k => (r.querySelector(`[data-k="${k}"]`)?.value || '').trim() || null;
+        return {
+          keyword: get('keyword'),
+          reply_text: null, // legacy
+          comment_reply_follower: get('comment_reply_follower'),
+          comment_reply_nonfollower: get('comment_reply_nonfollower'),
+          dm_template_follower: get('dm_template_follower'),
+          dm_template_nonfollower: get('dm_template_nonfollower'),
+        };
+      }).filter(x => x.keyword);
+    }
+
+    function clearRuleForm() {
+      el('mrClientId').value = '';
+      el('mrMediaId').value = '';
+      el('mrCRFollower').value = '';
+      el('mrCRNonFollower').value = '';
+      el('mrDMFollower').value = '';
+      el('mrDMNonFollower').value = '';
+      el('keywordsBox').innerHTML = '';
+      el('mrMsg').textContent = '';
+    }
+
+    async function createRule() {
+      const client_id = Number(el('mrClientId').value.trim());
+      const ig_media_id = el('mrMediaId').value.trim();
+      const comment_reply_follower = el('mrCRFollower').value.trim() || null;
+      const comment_reply_nonfollower = el('mrCRNonFollower').value.trim() || null;
+      const dm_template_follower = el('mrDMFollower').value.trim() || null;
+      const dm_template_nonfollower = el('mrDMNonFollower').value.trim() || null;
+      const keywords = gatherKeywords();
+      const msg = el('mrMsg');
+      msg.textContent = '';
+      try {
+        const payload = { client_id, ig_media_id, comment_reply_follower, comment_reply_nonfollower, dm_template_follower, dm_template_nonfollower, keywords };
+        const res = await api('/admin/media-rules', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        msg.className = 'text-sm text-green-600';
+        msg.textContent = '✅ Rule yaratildi';
+        // ro'yxatni yangilash, agar filter client ID to'ldirilgan bo'lsa
+        const flt = el('fltClientId').value.trim();
+        if (flt) loadRules();
+      } catch (e) {
+        msg.className = 'text-sm text-red-600';
+        msg.textContent = e.message;
+      }
+    }
+
+    function ruleRow(r) {
+      const kw = (r.keywords||[]).map(k => `<span class="tag">${k.keyword}</span>`).join(' ');
+      const follow = r.comment_reply_follower || '—';
+      const non    = r.comment_reply_nonfollower || '—';
+      const dmf    = r.dm_template_follower || '—';
+      const dmnf   = r.dm_template_nonfollower || '—';
+      return `
+        <tr>
+          <td class="text-gray-500">${r.id}</td>
+          <td class="mono">${r.ig_media_id}</td>
+          <td>
+            <div><span class="text-gray-500">F:</span> ${follow}</div>
+            <div><span class="text-gray-500">NF:</span> ${non}</div>
+          </td>
+          <td>
+            <div class="mono truncate max-w-[200px]" title="${dmf}">${dmf}</div>
+            <div class="mono truncate max-w-[200px]" title="${dmnf}">${dmnf}</div>
+          </td>
+          <td>${kw||'—'}</td>
+          <td class="text-right">
+            <button class="btn btn-ghost" onclick="deleteRule(${r.id})">Delete</button>
+          </td>
+        </tr>`;
+    }
+
+    async function loadRules() {
+      const cid = el('fltClientId').value.trim();
+      const tbody = el('rulesTbody');
+      tbody.innerHTML = '<tr><td colspan="6" class="text-gray-400">Yuklanmoqda...</td></tr>';
+      try {
+        const qs = cid ? ('?client_id='+encodeURIComponent(cid)) : '';
+        const list = await api('/admin/media-rules'+qs);
+        tbody.innerHTML = list.length ? list.map(ruleRow).join('') : '<tr><td colspan="6" class="text-gray-400">— Boʻsh —</td></tr>';
+      } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="6" class="text-red-600">${e.message}</td></tr>`;
+      }
+    }
+
+    async function deleteRule(id) {
+      if (!confirm('Rule #'+id+' o\'chirilsinmi?')) return;
+      try {
+        await api('/admin/media-rules/'+id, { method: 'DELETE' });
+        await loadRules();
+      } catch (e) {
+        alert(e.message);
+      }
+    }
+
+    // ---- Webhook tester ----
+    function loadWebhookSample() {
+      const sample = {
+        object: "page",
+        entry: [{
+          id: "1234567890",
+          changes: [{
+            field: "comments",
+            value: {
+              id: "1800cmtid1",
+              text: "+",
+              from: { id: "user_abc" },
+              media: { id: "1790media123" }
+            }
+          }]
+        }]
+      };
+      el('whPayload').value = JSON.stringify(sample, null, 2);
+      el('sigPreview').textContent = '';
+      el('whResult').textContent = '';
+    }
+
+    async function hmacSha256Hex(secret, dataBytes) {
+      // WebCrypto SubtleCrypto
+      const enc = new TextEncoder();
+      const key = await crypto.subtle.importKey(
+        'raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+      );
+      const sig = await crypto.subtle.sign('HMAC', key, dataBytes);
+      const arr = Array.from(new Uint8Array(sig));
+      return arr.map(b => b.toString(16).padStart(2,'0')).join('');
+    }
+
+    async function sendWebhook() {
+      const base = localStorage.getItem(LS.baseUrl) || '';
+      const secret = localStorage.getItem(LS.whSecret) || '';
+      const raw = el('whPayload').value;
+      let bodyBytes;
+      try {
+        // validate JSON and get bytes as UTF-8
+        JSON.parse(raw);
+        bodyBytes = new TextEncoder().encode(raw);
+      } catch (e) {
+        el('whResult').textContent = '❌ JSON xato: ' + e.message;
+        return;
+      }
+      try {
+        const hex = await hmacSha256Hex(secret, bodyBytes);
+        const header = 'sha256=' + hex;
+        el('sigPreview').textContent = header;
+        const res = await fetch(base + '/webhook', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Hub-Signature-256': header,
+          },
+          body: raw
+        });
+        const text = await res.text();
+        el('whResult').textContent = `HTTP ${res.status}\n` + text;
+      } catch (e) {
+        el('whResult').textContent = '❌ ' + e.message;
+      }
+    }
+
+    // ---- Tabs ----
+    function switchTab(name) {
+      document.querySelectorAll('.tab').forEach(b => b.classList.remove('tab-active'));
+      document.querySelector(`[data-tab="${name}"]`).classList.add('tab-active');
+      ['clients','rules','webhook'].forEach(t => {
+        el('tab-'+t).classList.toggle('hidden', t !== name);
+      });
+    }
+
+    // ---- Init ----
+    function init() {
+      loadSettings();
+      loadClients();
+      document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
+      // Settings
+      el('btnSaveSettings').addEventListener('click', saveSettings);
+      el('btnResetSettings').addEventListener('click', resetSettings);
+      // Clients
+      el('btnReloadClients').addEventListener('click', loadClients);
+      el('btnCreateClient').addEventListener('click', createClient);
+      // Rules
+      el('btnAddKeyword').addEventListener('click', () => {
+        el('keywordsBox').insertAdjacentHTML('beforeend', keywordRow());
+      });
+      el('btnClearRuleForm').addEventListener('click', clearRuleForm);
+      el('btnCreateRule').addEventListener('click', createRule);
+      el('btnLoadRules').addEventListener('click', loadRules);
+      // Webhook tester
+      el('btnLoadSample').addEventListener('click', loadWebhookSample);
+      el('btnSendWebhook').addEventListener('click', sendWebhook);
+      // Prefill webhook sample
+      loadWebhookSample();
+    }
+
+    document.addEventListener('DOMContentLoaded', init);
+  </script>
+</body>
+</html>
