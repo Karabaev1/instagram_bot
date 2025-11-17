@@ -1,0 +1,1171 @@
+app/auth.py
+# app/auth.py
+from datetime import datetime, timedelta
+from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+from passlib.context import CryptContext
+from jose import jwt, JWTError
+
+from app.db import get_db
+from app import models
+from app.config import get_settings
+
+settings = get_settings()
+router = APIRouter(prefix="/admin/auth", tags=["auth"])
+
+# --- USE bcrypt_sha256 (it will prehash long passwords safely) ---
+pwd_ctx = CryptContext(schemes=["bcrypt_sha256"], deprecated="auto")
+
+def hash_password(pw: str) -> str:
+    return pwd_ctx.hash(pw)
+
+def verify_password(pw: str, stored_hash: str) -> bool:
+    return pwd_ctx.verify(pw, stored_hash)
+
+# --- pydantic schemas ---
+class RegisterSuperIn(BaseModel):
+    username: str
+    password: str
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+# JWT helper
+def create_access_token(data: dict, expires_delta: timedelta | None = None):
+    to_encode = data.copy()
+    now = datetime.utcnow()
+    if expires_delta:
+        expire = now + expires_delta
+    else:
+        expire = now + timedelta(minutes=settings.JWT_EXP_MINUTES)
+    to_encode.update({"exp": expire, "iat": now})
+    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    return encoded_jwt
+
+# register-super (one-time)
+@router.post("/register-super", status_code=201)
+def register_super(payload: RegisterSuperIn, db: Session = Depends(get_db)):
+    exists = db.query(models.AdminUser).first()
+    if exists:
+        raise HTTPException(status_code=400, detail="Super admin already exists")
+    user = models.AdminUser(username=payload.username, password_hash=hash_password(payload.password), is_super=True)
+    db.add(user); db.commit(); db.refresh(user)
+    return {"ok": True, "id": user.id}
+
+# login -> JWT
+@router.post("/login", response_model=TokenOut)
+def login(payload: LoginIn, db: Session = Depends(get_db)):
+    user = db.query(models.AdminUser).filter(models.AdminUser.username == payload.username, models.AdminUser.is_active == True).first()
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token = create_access_token({"sub": str(user.id), "username": user.username})
+    return {"access_token": token, "token_type": "bearer"}
+
+app/config.py
+from pydantic_settings import BaseSettings
+from functools import lru_cache
+
+class Settings(BaseSettings):
+    ENV: str = "development"
+    LOG_LEVEL: str = "DEBUG"
+    ALLOWED_ORIGINS: str = "*"
+
+    DATABASE_URL: str = "sqlite:///./dev.db"
+
+    ADMIN_API_KEY: str = "dev-admin-key"
+
+    GRAPH_VERSION: str = "v21.0"
+    VERIFY_TOKEN: str = "test-verify-token"
+    PAGE_ACCESS_TOKEN: str | None = None
+    WEBHOOK_APP_SECRET: str | None = "test-secret-key"
+    IG_BUSINESS_ID: str | None = None
+
+    FEATURE_DM_ENABLED: bool = False
+    RATE_LIMIT_PER_MINUTE: int = 120
+    # ... mavjud sozlamalar ...
+    SECRET_KEY: str = "dev-secret-key-change-this"
+    JWT_ALGORITHM: str = "HS256"
+    JWT_EXP_MINUTES: int = 60 * 24  # token muddati (minutes)
+    class Config:
+        env_file = ".env"
+
+@lru_cache
+def get_settings():
+    return Settings()
+
+app/db.py
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, DeclarativeBase
+from app.config import get_settings
+
+settings = get_settings()
+
+connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(settings.DATABASE_URL, echo=False, future=True, connect_args=connect_args)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+
+
+class Base(DeclarativeBase):
+    pass
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def init_db():
+    from app import models
+    Base.metadata.create_all(bind=engine)
+
+app/main.py
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.responses import RedirectResponse
+
+from app.config import get_settings
+from routers import webhook, admin
+from app.db import init_db
+from fastapi.staticfiles import StaticFiles
+from app.auth import router as auth_router
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, RedirectResponse
+from jose import jwt, JWTError
+from app.config import get_settings
+from app.db import SessionLocal
+from app import models
+from fastapi.staticfiles import StaticFiles
+from app.auth import router as auth_router  # make sure this import exists
+
+settings = get_settings()
+
+
+
+PUBLIC_PREFIXES = (
+    "/admin/auth",               # login/register-super API (public)
+    "/webhook",                  # webhook endpoints
+    "/openapi.json", "/docs", "/redoc", "/favicon.ico",
+)
+
+# frontend-ga oid PUBLIC path'lar (login va statik fayllar)
+FRONTEND_PUBLIC = (
+    "/admin-ui/login.html",
+    "/admin-ui/",                # allow dir root (StaticFiles may redirect)
+    "/admin-ui/static",          # agar siz statik katalog ishlatsangiz
+    "/admin-ui/assets",          # umumiy nomlar (moslashtiring)
+)
+
+STATIC_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".svg", ".ico", ".map", ".woff2", ".woff", ".ttf")
+
+
+
+def create_app():
+    app = FastAPI(title="IG Comment Auto-Reply (MVP)")
+
+    settings = get_settings()
+    origins = [o.strip() for o in (settings.ALLOWED_ORIGINS or "*").split(",")]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(webhook.router)
+    app.include_router(admin.router)
+    return app
+
+app = create_app()
+
+
+
+@app.on_event("startup")
+def _startup():
+    init_db()
+
+
+
+@app.middleware("http")
+async def admin_auth_middleware(request: Request, call_next):
+    path = request.url.path or ""
+
+    # 1) Umumiy public endpointlarni ochib qo'yamiz
+    for p in PUBLIC_PREFIXES:
+        if path.startswith(p):
+            return await call_next(request)
+
+    # 2) Frontend login va static fayllarini ham public qiling
+    for p in FRONTEND_PUBLIC:
+        if path.startswith(p):
+            return await call_next(request)
+
+    # 2b) yoki agar fayl extension statik bo'lsa (js/css/image) - ruxsat
+    if any(path.lower().endswith(ext) for ext in STATIC_EXT):
+        return await call_next(request)
+
+    # 3) Endi admin sahifalari (API va SPA)ni himoyalaymiz
+    if path.startswith("/admin") or path.startswith("/admin-ui"):
+        # X-API-Key fallback (dev)
+        x_api_key = request.headers.get("x-api-key")
+        if x_api_key and x_api_key == settings.ADMIN_API_KEY:
+            return await call_next(request)
+
+        # Authorization: Bearer <token>
+        auth = request.headers.get("authorization", "")
+        if auth and auth.lower().startswith("bearer "):
+            token = auth.split(None, 1)[1]
+            try:
+                payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+                sub = payload.get("sub")
+                if not sub:
+                    return JSONResponse({"detail": "Invalid token (no sub)"}, status_code=401)
+                # verify admin user exists
+                db = SessionLocal()
+                try:
+                    user = db.query(models.AdminUser).filter(models.AdminUser.id == int(sub), models.AdminUser.is_active==True).first()
+                    if not user:
+                        return JSONResponse({"detail": "Admin user not found"}, status_code=401)
+                finally:
+                    db.close()
+                return await call_next(request)
+            except JWTError:
+                return JSONResponse({"detail": "Invalid token"}, status_code=401)
+
+        # Agar brauzer HTML so‘rov yuborgan bo‘lsa — login sahifasiga yo‘naltiramiz
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept:
+            # redirect the browser to the public login page (bu login sahifasi PUBLIC bo'lishi kerak)
+            return RedirectResponse(url="/admin-ui/login.html", status_code=302)
+        # API chaqiruvlar uchun JSON 401 qaytaramiz
+        return JSONResponse({"detail": "Not authenticated"}, status_code=401)
+
+    # 4) Boshqa yo‘nalishlar — ruxsat
+    return await call_next(request)
+
+
+@app.get("/", include_in_schema=False)
+def root_redirect():
+    return RedirectResponse(url="/admin-ui/login.html")
+
+app.mount("/admin-ui", StaticFiles(directory="frontend", html=True), name="frontend")
+app.include_router(auth_router)
+
+app/models.py
+from sqlalchemy import String, Integer, Boolean, ForeignKey, UniqueConstraint, Text, DateTime
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from datetime import datetime
+from app.db import Base
+
+
+
+class AdminUser(Base):
+    __tablename__ = "admin_users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(Text)
+    is_super: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class Client(Base):
+    __tablename__ = "clients"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    api_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    ig_user_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    page_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    media_rules: Mapped[list["MediaRule"]] = relationship(back_populates="client")
+
+
+class MediaRule(Base):
+    __tablename__ = "media_rules"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("clients.id", ondelete="CASCADE"), index=True)
+    ig_media_id: Mapped[str] = mapped_column(String(64), index=True)
+
+    # DEPRECATED: default_reply (qoldiramiz, backward-compat)
+    default_reply: Mapped[str] = mapped_column(Text)
+
+    # YANGI: follower/nonfollower komment javoblari (default)
+    comment_reply_follower: Mapped[str | None] = mapped_column(Text, nullable=True)
+    comment_reply_nonfollower: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # YANGI: follower/nonfollower DM templatelari (default)
+    dm_template_follower: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dm_template_nonfollower: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    client: Mapped[Client] = relationship(back_populates="media_rules")
+    keyword_replies: Mapped[list["KeywordReply"]] = relationship(back_populates="media_rule", cascade="all, delete-orphan")
+
+    __table_args__ = (UniqueConstraint("client_id", "ig_media_id", name="uix_client_media"),)
+
+
+class KeywordReply(Base):
+    __tablename__ = "keyword_replies"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    media_rule_id: Mapped[int] = mapped_column(ForeignKey("media_rules.id", ondelete="CASCADE"), index=True)
+    keyword: Mapped[str] = mapped_column(String(64), index=True)
+
+    # old:
+    reply_text: Mapped[str] = mapped_column(Text)
+
+    # YANGI: follower/nonfollower bo‘yicha override
+    comment_reply_follower: Mapped[str | None] = mapped_column(Text, nullable=True)
+    comment_reply_nonfollower: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dm_template_follower: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dm_template_nonfollower: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    media_rule: Mapped[MediaRule] = relationship(back_populates="keyword_replies")
+    __table_args__ = (UniqueConstraint("media_rule_id", "keyword", name="uix_media_keyword"),)
+
+class CommentLog(Base):
+    __tablename__ = "comment_logs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    client_id: Mapped[int | None] = mapped_column(ForeignKey("clients.id", ondelete="SET NULL"), index=True, nullable=True)
+    ig_comment_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    ig_media_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    from_user_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reply_sent: Mapped[bool] = mapped_column(Boolean, default=False)
+    reply_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+app/schemas.py
+from pydantic import BaseModel, Field
+from typing import List, Optional
+
+class KeywordCreate(BaseModel):
+    keyword: str
+    reply_text: Optional[str] = None  # legacy
+    comment_reply_follower: Optional[str] = None
+    comment_reply_nonfollower: Optional[str] = None
+    dm_template_follower: Optional[str] = None
+    dm_template_nonfollower: Optional[str] = None
+
+class MediaRuleCreate(BaseModel):
+    client_id: int
+    ig_media_id: str
+    default_reply: Optional[str] = None
+    comment_reply_follower: Optional[str] = None
+    comment_reply_nonfollower: Optional[str] = None
+    dm_template_follower: Optional[str] = None
+    dm_template_nonfollower: Optional[str] = None
+    keywords: List[KeywordCreate] = Field(default_factory=list)
+
+class MediaRuleOut(BaseModel):
+    id: int
+    client_id: int
+    ig_media_id: str
+    default_reply: Optional[str]
+    is_active: bool
+    comment_reply_follower: Optional[str]
+    comment_reply_nonfollower: Optional[str]
+    dm_template_follower: Optional[str]
+    dm_template_nonfollower: Optional[str]
+    keywords: List[KeywordCreate]
+    class Config:
+        from_attributes = True
+
+class ClientCreate(BaseModel):
+    name: str
+    api_key: str
+    ig_user_id: Optional[str] = None
+    page_id: Optional[str] = None
+
+class ClientOut(BaseModel):
+    id: int
+    name: str
+    api_key: str
+    ig_user_id: Optional[str]
+    page_id: Optional[str]
+    is_active: bool
+    class Config:
+        from_attributes = True
+
+frontend/admin.html
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IG Auto-Reply Admin Dashboard</title>
+  <!-- Tailwind via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .card { @apply bg-white shadow-md rounded-2xl p-5; }
+    .btn  { @apply px-4 py-2 rounded-xl shadow text-sm font-medium; }
+    .btn-primary { @apply bg-black text-white hover:bg-gray-800; }
+    .btn-ghost   { @apply hover:bg-gray-100; }
+    .input { @apply border rounded-xl px-3 py-2 w-full outline-none focus:ring-2 focus:ring-black/30; }
+    .label { @apply text-sm font-medium text-gray-700; }
+    .tag   { @apply inline-flex items-center text-xs px-2 py-1 rounded-full bg-gray-100; }
+    .pill  { @apply inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded-full; }
+    .table { @apply w-full text-sm; }
+    .table th { @apply text-left text-gray-500 font-semibold pb-2; }
+    .table td { @apply py-2 align-top; }
+    .divider { @apply h-px bg-gray-200 my-4; }
+    .tab { @apply px-3 py-2 rounded-xl text-sm font-medium cursor-pointer; }
+    .tab-active { @apply bg-black text-white; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+  </style>
+</head>
+<body class="min-h-screen bg-gray-50">
+  <header class="sticky top-0 z-10 bg-white/70 backdrop-blur border-b">
+    <div class="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between">
+      <div class="font-semibold">📬 IG Auto-Reply Admin</div>
+      <div class="flex items-center gap-2 text-xs text-gray-500" id="statusBar"></div>
+    </div>
+  </header>
+
+  <main class="max-w-6xl mx-auto px-4 py-6 space-y-6">
+    <!-- Settings / Login Card -->
+    <section class="card">
+      <div class="flex items-center justify-between">
+        <h2 class="text-lg font-semibold">🔐 Ulanish sozlamalari</h2>
+        <button class="btn btn-ghost" id="btnResetSettings">Reset</button>
+      </div>
+      <div class="grid md:grid-cols-3 gap-4 mt-4">
+        <div>
+          <label class="label">API Base URL</label>
+          <input id="inpBaseUrl" class="input" placeholder="http://127.0.0.1:8000" />
+          <p class="text-xs text-gray-500 mt-1">FastAPI backend manzili</p>
+        </div>
+        <div>
+          <label class="label">Admin API Key (X-API-Key)</label>
+          <input id="inpAdminKey" class="input" placeholder="dev-admin-key" />
+          <p class="text-xs text-gray-500 mt-1">.env → ADMIN_API_KEY</p>
+        </div>
+        <div>
+          <label class="label">Webhook App Secret (HMAC)</label>
+          <input id="inpWebhookSecret" class="input" placeholder="test-secret-key" />
+          <p class="text-xs text-gray-500 mt-1">.env → WEBHOOK_APP_SECRET</p>
+        </div>
+      </div>
+      <div class="mt-4 flex items-center gap-2">
+        <button class="btn btn-primary" id="btnSaveSettings">Saqlash</button>
+        <span id="settingsToast" class="text-sm text-gray-500"></span>
+      </div>
+    </section>
+
+    <!-- Tabs -->
+    <nav class="flex items-center gap-2">
+      <button class="tab tab-active" data-tab="clients">👤 Clients</button>
+      <button class="tab" data-tab="rules">🧩 Media Rules</button>
+      <button class="tab" data-tab="webhook">🛰️ Webhook Tester</button>
+    </nav>
+
+    <!-- Clients Tab -->
+    <section id="tab-clients" class="card">
+      <h3 class="text-base font-semibold mb-3">👤 Clients</h3>
+      <div class="grid md:grid-cols-2 gap-6">
+        <div>
+          <h4 class="font-medium mb-2">Yaratish</h4>
+          <div class="grid gap-3">
+            <div>
+              <label class="label">Name</label>
+              <input id="clName" class="input" placeholder="Client A" />
+            </div>
+            <div>
+              <label class="label">API Key (client)</label>
+              <input id="clApiKey" class="input" placeholder="client-a" />
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="label">IG User ID</label>
+                <input id="clIgUser" class="input" placeholder="1784..." />
+              </div>
+              <div>
+                <label class="label">Page ID</label>
+                <input id="clPageId" class="input" placeholder="1234567890" />
+              </div>
+            </div>
+            <button class="btn btn-primary" id="btnCreateClient">Client yaratish</button>
+            <div id="clMsg" class="text-sm"></div>
+          </div>
+        </div>
+        <div>
+          <h4 class="font-medium mb-2">Roʻyxat</h4>
+          <div class="overflow-x-auto">
+            <table class="table">
+              <thead>
+                <tr><th>ID</th><th>Name</th><th>Page ID</th><th>Active</th></tr>
+              </thead>
+              <tbody id="clientsTbody"></tbody>
+            </table>
+          </div>
+          <div class="mt-3 flex items-center gap-2">
+            <button class="btn btn-ghost" id="btnReloadClients">Reload</button>
+            <span class="text-xs text-gray-500">GET /admin/clients</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Rules Tab -->
+    <section id="tab-rules" class="card hidden">
+      <h3 class="text-base font-semibold mb-3">🧩 Media Rules</h3>
+      <div class="grid md:grid-cols-2 gap-6">
+        <div>
+          <h4 class="font-medium mb-2">Yaratish / Yangilash</h4>
+          <div class="grid gap-3">
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="label">Client ID</label>
+                <input id="mrClientId" class="input" type="number" placeholder="1" />
+              </div>
+              <div>
+                <label class="label">IG Media ID</label>
+                <input id="mrMediaId" class="input" placeholder="1790media123" />
+              </div>
+            </div>
+            <div class="grid md:grid-cols-2 gap-3">
+              <div>
+                <label class="label">Comment reply (Follower)</label>
+                <input id="mrCRFollower" class="input" placeholder="✅ Sizga DM yubordik!" />
+              </div>
+              <div>
+                <label class="label">Comment reply (Non-Follower)</label>
+                <input id="mrCRNonFollower" class="input" placeholder="⚠️ Obuna bo‘lmadingiz." />
+              </div>
+            </div>
+            <div class="grid md:grid-cols-2 gap-3">
+              <div>
+                <label class="label">DM template (Follower)</label>
+                <input id="mrDMFollower" class="input" placeholder="https://example.com" />
+              </div>
+              <div>
+                <label class="label">DM template (Non-Follower)</label>
+                <input id="mrDMNonFollower" class="input" placeholder="Follow + START yuboring" />
+              </div>
+            </div>
+
+            <div>
+              <div class="flex items-center justify-between">
+                <label class="label">Keywordlar</label>
+                <button class="btn btn-ghost" id="btnAddKeyword">+ Add keyword</button>
+              </div>
+              <div id="keywordsBox" class="space-y-2"></div>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button class="btn btn-primary" id="btnCreateRule">Create</button>
+              <button class="btn btn-ghost" id="btnClearRuleForm">Clear form</button>
+              <span id="mrMsg" class="text-sm"></span>
+            </div>
+          </div>
+        </div>
+        <div>
+          <h4 class="font-medium mb-2">Roʻyxat (Client ID bo‘yicha)</h4>
+          <div class="flex items-center gap-2 mb-2">
+            <input id="fltClientId" class="input w-40" placeholder="Client ID (1)" />
+            <button class="btn btn-ghost" id="btnLoadRules">Load</button>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="table">
+              <thead>
+                <tr><th>ID</th><th>Media</th><th>Follower / Non</th><th>DMs</th><th>Keywords</th><th></th></tr>
+              </thead>
+              <tbody id="rulesTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Webhook Tester Tab -->
+    <section id="tab-webhook" class="card hidden">
+      <h3 class="text-base font-semibold mb-3">🛰️ Webhook Tester</h3>
+      <p class="text-sm text-gray-600 mb-3">POST /webhook ga JSON yuborib, brauzerda HMAC (X-Hub-Signature-256) hisoblash.</p>
+      <div class="grid md:grid-cols-2 gap-6">
+        <div class="grid gap-3">
+          <label class="label">Payload (JSON)</label>
+          <textarea id="whPayload" class="input mono h-64" spellcheck="false"></textarea>
+          <div class="text-xs text-gray-500">HMAC sha256 = <span id="sigPreview" class="mono"></span></div>
+          <div class="flex items-center gap-2">
+            <button class="btn btn-primary" id="btnSendWebhook">Send</button>
+            <button class="btn btn-ghost" id="btnLoadSample">Load sample</button>
+          </div>
+        </div>
+        <div>
+          <label class="label">Natija</label>
+          <pre id="whResult" class="bg-gray-900 text-gray-100 p-3 rounded-xl text-xs overflow-auto h-72"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // ---- Local storage based settings ----
+    const LS = {
+      baseUrl: 'ig_base_url',
+      adminKey: 'ig_admin_key',
+      whSecret: 'ig_wh_secret'
+    };
+
+    const el = id => document.getElementById(id);
+
+    function loadSettings() {
+      el('inpBaseUrl').value = localStorage.getItem(LS.baseUrl) || 'http://127.0.0.1:8000';
+      el('inpAdminKey').value = localStorage.getItem(LS.adminKey) || 'dev-admin-key';
+      el('inpWebhookSecret').value = localStorage.getItem(LS.whSecret) || 'test-secret-key';
+      updateStatusBar();
+    }
+
+    function saveSettings() {
+      localStorage.setItem(LS.baseUrl, el('inpBaseUrl').value.trim());
+      localStorage.setItem(LS.adminKey, el('inpAdminKey').value.trim());
+      localStorage.setItem(LS.whSecret, el('inpWebhookSecret').value.trim());
+      el('settingsToast').textContent = '✅ Saqlandi';
+      setTimeout(()=> el('settingsToast').textContent = '', 1500);
+      updateStatusBar();
+    }
+
+    function resetSettings() {
+      localStorage.removeItem(LS.baseUrl);
+      localStorage.removeItem(LS.adminKey);
+      localStorage.removeItem(LS.whSecret);
+      loadSettings();
+    }
+
+    function statusPill(text) {
+      return `<span class="pill bg-gray-100"><span class="text-gray-500">${text}</span></span>`
+    }
+
+    function updateStatusBar() {
+      const base = localStorage.getItem(LS.baseUrl) || '—';
+      const key = localStorage.getItem(LS.adminKey) ? 'set' : '—';
+      const wh  = localStorage.getItem(LS.whSecret) ? 'set' : '—';
+      el('statusBar').innerHTML = `${statusPill('API: '+base)} ${statusPill('AdminKey: '+key)} ${statusPill('WebhookSecret: '+wh)}`;
+    }
+
+    // ---- Basic fetch helper ----
+    async function api(path, opts={}) {
+      const base = localStorage.getItem(LS.baseUrl) || '';
+      const key  = localStorage.getItem(LS.adminKey) || '';
+      const headers = Object.assign({ 'X-API-Key': key }, opts.headers || {});
+      const res = await fetch(base + path, Object.assign({}, opts, { headers }));
+      if (!res.ok) {
+        let msg = `${res.status} ${res.statusText}`;
+        try { const j = await res.json(); msg += `\n${JSON.stringify(j)}` } catch {}
+        throw new Error(msg);
+      }
+      const ct = res.headers.get('content-type')||'';
+      if (ct.includes('application/json')) return res.json();
+      return res.text();
+    }
+
+    // ---- Clients ----
+    async function loadClients() {
+      const tbody = el('clientsTbody');
+      tbody.innerHTML = '<tr><td colspan="4" class="text-gray-400">Yuklanmoqda...</td></tr>';
+      try {
+        const list = await api('/admin/clients');
+        tbody.innerHTML = list.map(c => `
+          <tr>
+            <td class="text-gray-500">${c.id}</td>
+            <td>${c.name}</td>
+            <td><span class="tag">${c.page_id||'—'}</span></td>
+            <td>${c.is_active? '✅' : '⛔️'}</td>
+          </tr>
+        `).join('');
+      } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="4" class="text-red-600">${e.message}</td></tr>`;
+      }
+    }
+
+    async function createClient() {
+      const name = el('clName').value.trim();
+      const apiKey = el('clApiKey').value.trim();
+      const igUser = el('clIgUser').value.trim() || null;
+      const pageId = el('clPageId').value.trim() || null;
+      const msg = el('clMsg');
+      msg.textContent = '';
+      try {
+        await api('/admin/clients', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, api_key: apiKey, ig_user_id: igUser, page_id: pageId })
+        });
+        msg.className = 'text-sm text-green-600';
+        msg.textContent = '✅ Yaratildi';
+        await loadClients();
+      } catch (e) {
+        msg.className = 'text-sm text-red-600';
+        msg.textContent = e.message;
+      }
+    }
+
+    // ---- Media Rules ----
+    function keywordRow(data={}) {
+      const id = 'kw_' + Math.random().toString(36).slice(2,7);
+      return `
+        <div class="grid gap-2 p-3 bg-gray-50 rounded-xl" data-row="${id}">
+          <div class="grid md:grid-cols-5 gap-2">
+            <input class="input md:col-span-1" placeholder="keyword (e.g. +)" data-k="keyword" value="${(data.keyword||'').replace(/\"/g,'&quot;')}">
+            <input class="input md:col-span-2" placeholder="comment (follower)" data-k="comment_reply_follower" value="${data.comment_reply_follower||''}">
+            <input class="input md:col-span-2" placeholder="comment (non-follower)" data-k="comment_reply_nonfollower" value="${data.comment_reply_nonfollower||''}">
+          </div>
+          <div class="grid md:grid-cols-3 gap-2">
+            <input class="input" placeholder="dm template (follower)" data-k="dm_template_follower" value="${data.dm_template_follower||''}">
+            <input class="input" placeholder="dm template (non-follower)" data-k="dm_template_nonfollower" value="${data.dm_template_nonfollower||''}">
+            <div class="flex items-center justify-end"><button class="btn btn-ghost" onclick="this.closest('[data-row]').remove()">Delete</button></div>
+          </div>
+        </div>`;
+    }
+
+    function gatherKeywords() {
+      const box = el('keywordsBox');
+      const rows = Array.from(box.querySelectorAll('[data-row]'));
+      return rows.map(r => {
+        const get = k => (r.querySelector(`[data-k="${k}"]`)?.value || '').trim() || null;
+        return {
+          keyword: get('keyword'),
+          reply_text: null, // legacy
+          comment_reply_follower: get('comment_reply_follower'),
+          comment_reply_nonfollower: get('comment_reply_nonfollower'),
+          dm_template_follower: get('dm_template_follower'),
+          dm_template_nonfollower: get('dm_template_nonfollower'),
+        };
+      }).filter(x => x.keyword);
+    }
+
+    function clearRuleForm() {
+      el('mrClientId').value = '';
+      el('mrMediaId').value = '';
+      el('mrCRFollower').value = '';
+      el('mrCRNonFollower').value = '';
+      el('mrDMFollower').value = '';
+      el('mrDMNonFollower').value = '';
+      el('keywordsBox').innerHTML = '';
+      el('mrMsg').textContent = '';
+    }
+
+    async function createRule() {
+      const client_id = Number(el('mrClientId').value.trim());
+      const ig_media_id = el('mrMediaId').value.trim();
+      const comment_reply_follower = el('mrCRFollower').value.trim() || null;
+      const comment_reply_nonfollower = el('mrCRNonFollower').value.trim() || null;
+      const dm_template_follower = el('mrDMFollower').value.trim() || null;
+      const dm_template_nonfollower = el('mrDMNonFollower').value.trim() || null;
+      const keywords = gatherKeywords();
+      const msg = el('mrMsg');
+      msg.textContent = '';
+      try {
+        const payload = { client_id, ig_media_id, comment_reply_follower, comment_reply_nonfollower, dm_template_follower, dm_template_nonfollower, keywords };
+        const res = await api('/admin/media-rules', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        msg.className = 'text-sm text-green-600';
+        msg.textContent = '✅ Rule yaratildi';
+        // ro'yxatni yangilash, agar filter client ID to'ldirilgan bo'lsa
+        const flt = el('fltClientId').value.trim();
+        if (flt) loadRules();
+      } catch (e) {
+        msg.className = 'text-sm text-red-600';
+        msg.textContent = e.message;
+      }
+    }
+
+    function ruleRow(r) {
+      const kw = (r.keywords||[]).map(k => `<span class="tag">${k.keyword}</span>`).join(' ');
+      const follow = r.comment_reply_follower || '—';
+      const non    = r.comment_reply_nonfollower || '—';
+      const dmf    = r.dm_template_follower || '—';
+      const dmnf   = r.dm_template_nonfollower || '—';
+      return `
+        <tr>
+          <td class="text-gray-500">${r.id}</td>
+          <td class="mono">${r.ig_media_id}</td>
+          <td>
+            <div><span class="text-gray-500">F:</span> ${follow}</div>
+            <div><span class="text-gray-500">NF:</span> ${non}</div>
+          </td>
+          <td>
+            <div class="mono truncate max-w-[200px]" title="${dmf}">${dmf}</div>
+            <div class="mono truncate max-w-[200px]" title="${dmnf}">${dmnf}</div>
+          </td>
+          <td>${kw||'—'}</td>
+          <td class="text-right">
+            <button class="btn btn-ghost" onclick="deleteRule(${r.id})">Delete</button>
+          </td>
+        </tr>`;
+    }
+
+    async function loadRules() {
+      const cid = el('fltClientId').value.trim();
+      const tbody = el('rulesTbody');
+      tbody.innerHTML = '<tr><td colspan="6" class="text-gray-400">Yuklanmoqda...</td></tr>';
+      try {
+        const qs = cid ? ('?client_id='+encodeURIComponent(cid)) : '';
+        const list = await api('/admin/media-rules'+qs);
+        tbody.innerHTML = list.length ? list.map(ruleRow).join('') : '<tr><td colspan="6" class="text-gray-400">— Boʻsh —</td></tr>';
+      } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="6" class="text-red-600">${e.message}</td></tr>`;
+      }
+    }
+
+    async function deleteRule(id) {
+      if (!confirm('Rule #'+id+' o\'chirilsinmi?')) return;
+      try {
+        await api('/admin/media-rules/'+id, { method: 'DELETE' });
+        await loadRules();
+      } catch (e) {
+        alert(e.message);
+      }
+    }
+
+    // ---- Webhook tester ----
+    function loadWebhookSample() {
+      const sample = {
+        object: "page",
+        entry: [{
+          id: "1234567890",
+          changes: [{
+            field: "comments",
+            value: {
+              id: "1800cmtid1",
+              text: "+",
+              from: { id: "user_abc" },
+              media: { id: "1790media123" }
+            }
+          }]
+        }]
+      };
+      el('whPayload').value = JSON.stringify(sample, null, 2);
+      el('sigPreview').textContent = '';
+      el('whResult').textContent = '';
+    }
+
+    async function hmacSha256Hex(secret, dataBytes) {
+      // WebCrypto SubtleCrypto
+      const enc = new TextEncoder();
+      const key = await crypto.subtle.importKey(
+        'raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+      );
+      const sig = await crypto.subtle.sign('HMAC', key, dataBytes);
+      const arr = Array.from(new Uint8Array(sig));
+      return arr.map(b => b.toString(16).padStart(2,'0')).join('');
+    }
+
+    async function sendWebhook() {
+      const base = localStorage.getItem(LS.baseUrl) || '';
+      const secret = localStorage.getItem(LS.whSecret) || '';
+      const raw = el('whPayload').value;
+      let bodyBytes;
+      try {
+        // validate JSON and get bytes as UTF-8
+        JSON.parse(raw);
+        bodyBytes = new TextEncoder().encode(raw);
+      } catch (e) {
+        el('whResult').textContent = '❌ JSON xato: ' + e.message;
+        return;
+      }
+      try {
+        const hex = await hmacSha256Hex(secret, bodyBytes);
+        const header = 'sha256=' + hex;
+        el('sigPreview').textContent = header;
+        const res = await fetch(base + '/webhook', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Hub-Signature-256': header,
+          },
+          body: raw
+        });
+        const text = await res.text();
+        el('whResult').textContent = `HTTP ${res.status}\n` + text;
+      } catch (e) {
+        el('whResult').textContent = '❌ ' + e.message;
+      }
+    }
+
+    // ---- Tabs ----
+    function switchTab(name) {
+      document.querySelectorAll('.tab').forEach(b => b.classList.remove('tab-active'));
+      document.querySelector(`[data-tab="${name}"]`).classList.add('tab-active');
+      ['clients','rules','webhook'].forEach(t => {
+        el('tab-'+t).classList.toggle('hidden', t !== name);
+      });
+    }
+
+    // ---- Init ----
+    function init() {
+      loadSettings();
+      loadClients();
+      document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
+      // Settings
+      el('btnSaveSettings').addEventListener('click', saveSettings);
+      el('btnResetSettings').addEventListener('click', resetSettings);
+      // Clients
+      el('btnReloadClients').addEventListener('click', loadClients);
+      el('btnCreateClient').addEventListener('click', createClient);
+      // Rules
+      el('btnAddKeyword').addEventListener('click', () => {
+        el('keywordsBox').insertAdjacentHTML('beforeend', keywordRow());
+      });
+      el('btnClearRuleForm').addEventListener('click', clearRuleForm);
+      el('btnCreateRule').addEventListener('click', createRule);
+      el('btnLoadRules').addEventListener('click', loadRules);
+      // Webhook tester
+      el('btnLoadSample').addEventListener('click', loadWebhookSample);
+      el('btnSendWebhook').addEventListener('click', sendWebhook);
+      // Prefill webhook sample
+      loadWebhookSample();
+    }
+
+    document.addEventListener('DOMContentLoaded', init);
+  </script>
+</body>
+</html>
+
+frontend/login.html
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Admin Login — IG Auto-Reply</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-gradient-to-br from-gray-100 to-white flex items-center justify-center">
+
+  <div class="w-full max-w-md p-8 bg-white rounded-2xl shadow-lg">
+    <h1 class="text-2xl font-bold mb-4 text-center">IG Auto-Reply — Admin login</h1>
+    <p class="text-sm text-gray-500 text-center mb-6">Super-admin bilan tizimga kiring</p>
+
+    <div id="msg" class="text-sm mb-4 text-center"></div>
+
+    <label class="block text-sm font-medium text-gray-700">Username</label>
+    <input id="inpUser" class="mt-1 block w-full px-4 py-2 border rounded-lg" placeholder="admin" />
+
+    <label class="block text-sm font-medium text-gray-700 mt-4">Password</label>
+    <input id="inpPass" type="password" class="mt-1 block w-full px-4 py-2 border rounded-lg" placeholder="●●●●●●" />
+
+    <div class="flex items-center justify-between mt-6">
+      <button id="btnLogin" class="px-4 py-2 rounded-lg bg-black text-white hover:bg-gray-800">Kirish</button>
+      <button id="btnGotoChange" class="text-sm text-gray-600 hover:text-black">Parolni o'zgartirish</button>
+    </div>
+
+    <hr class="my-6" />
+    <div class="text-xs text-gray-500 text-center">
+      Agar super-admin hali yaratilmagan bo'lsa, terminal yoki curl orqali uni yarating.<br>
+      <code>POST /admin/auth/register-super</code>
+    </div>
+  </div>
+
+  <script>
+    const base = localStorage.getItem('ig_base_url') || 'http://127.0.0.1:8000';
+    const outMsg = (t, c) => {
+      const el = document.getElementById('msg');
+      el.textContent = t;
+      el.style.color = c || 'red';
+    };
+    async function api(path, opts={}) {
+      const base = localStorage.getItem(LS.baseUrl) || '';
+      const token = localStorage.getItem('ig_jwt') || '';
+      // prefer JWT; fallback to X-API-Key (dev)
+      const headers = Object.assign({}, opts.headers || {});
+      if (token) {
+      headers['Authorization'] = 'Bearer ' + token;
+    }  else {
+      const key = localStorage.getItem(LS.adminKey) || '';
+      if (key) headers['X-API-Key'] = key;
+    }
+    const res = await fetch(base + path, Object.assign({}, opts, { headers }));
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try { const j = await res.json(); msg += `\n${JSON.stringify(j)}` } catch {}
+      throw new Error(msg);
+    }
+    const ct = res.headers.get('content-type')||'';
+    if (ct.includes('application/json')) return res.json();
+    return res.text();
+  }
+
+    async function login() {
+      const u = document.getElementById('inpUser').value.trim();
+      const p = document.getElementById('inpPass').value;
+      outMsg('');
+      if (!u || !p) return outMsg('⚠️ Username va parol kiritilishi kerak');
+
+      try {
+        const res = await fetch(base + '/admin/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: u, password: p })
+        });
+
+        if (!res.ok) {
+          const t = await res.text();
+          throw new Error(t);
+        }
+
+        const j = await res.json();
+        if (!j.access_token) throw new Error('Token olinmadi');
+
+        // tokenni localStorage'ga saqlaymiz
+        localStorage.setItem('ig_jwt', j.access_token);
+
+        outMsg('✅ Muvaffaqiyatli kirdingiz!', 'green');
+        setTimeout(() => {
+          window.location.href = base + '/admin-ui/admin.html';
+        }, 1000);
+      } catch (e) {
+        console.error(e);
+        outMsg('❌ Login xato: ' + e.message);
+      }
+    }
+
+    document.getElementById('btnLogin').addEventListener('click', login);
+    document.getElementById('inpPass').addEventListener('keydown', e => {
+      if (e.key === 'Enter') login();
+    });
+
+    document.getElementById('btnGotoChange').addEventListener('click', () => {
+      alert('Parol o‘zgartirish moduli keyingi bosqichda qo‘shiladi.');
+    });
+  </script>
+</body>
+</html>
+
+routers/webhook.py
+# app/routers/webhook.py
+
+from fastapi import APIRouter, Request, HTTPException, Depends, Query, Header
+from fastapi.responses import PlainTextResponse
+from sqlalchemy.orm import Session
+from app.db import get_db
+from app.config import get_settings
+from app.models import Client, CommentLog
+from services.rules import choose_reply_for_comment
+
+import hmac, hashlib, json
+import logging
+
+router = APIRouter(tags=["webhook"])
+settings = get_settings()
+logger = logging.getLogger("webhook")
+
+# --- HMAC (X-Hub-Signature-256) tekshiruvi ---
+def verify_signature(secret: str | None, signature_header: str | None, body: bytes) -> bool:
+    """
+    Facebook/IG POST webhooklari: X-Hub-Signature-256: sha256=<hexdigest>
+    """
+    if not secret:
+        # Dev rejimida secret bo'lmasa — tekshiruvni o'tkazib yuboramiz
+        return True
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+    sent = signature_header.split("=", 1)[1].strip()
+    calc = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sent, calc)
+
+# --- GET: verify (hub.* + fallback nomlari) ---
+@router.get("/webhook")
+async def verify(
+    hub_mode: str | None = Query(None, alias="hub.mode"),
+    hub_challenge: str | None = Query(None, alias="hub.challenge"),
+    hub_verify_token: str | None = Query(None, alias="hub.verify_token"),
+    # qo'lda test qilish uchun fallback paramlar:
+    mode: str | None = None,
+    challenge: str | None = None,
+    verify_token: str | None = None,
+):
+    mode_value = hub_mode or mode
+    token_value = hub_verify_token or verify_token
+    challenge_value = hub_challenge or challenge
+
+    if mode_value == "subscribe" and token_value == settings.VERIFY_TOKEN:
+        return PlainTextResponse(challenge_value or "")
+
+    raise HTTPException(status_code=403, detail="Verification failed")
+
+# --- POST: event qabul qilish ---
+@router.post("/webhook")
+async def receive(
+    request: Request,
+    db: Session = Depends(get_db),
+    x_hub_signature_256: str | None = Header(default=None, alias="X-Hub-Signature-256"),
+):
+    # 1) Imzo tekshiruvi
+    body = await request.body()
+    if not verify_signature(settings.WEBHOOK_APP_SECRET, x_hub_signature_256, body):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    # 2) JSON parse
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    # 3) Entry/changes loop
+    for entry in payload.get("entry", []):
+        page_id = entry.get("id")
+        client = db.query(Client).filter(
+            Client.page_id == str(page_id),
+            Client.is_active == True
+        ).first()
+
+        for change in entry.get("changes", []):
+            if change.get("field") != "comments":
+                continue
+
+            val = change.get("value", {}) or {}
+            comment_id = val.get("id")
+            ig_media_id = (val.get("media") or {}).get("id")
+            text = (val.get("text") or "")
+            from_user_id = (val.get("from") or {}).get("id")
+
+            if not comment_id:
+                continue
+
+            # 4) Idempotency
+            if db.query(CommentLog).filter(CommentLog.ig_comment_id == str(comment_id)).first():
+                continue
+
+            log = CommentLog(
+                client_id=client.id if client else None,
+                ig_comment_id=str(comment_id),
+                ig_media_id=str(ig_media_id) if ig_media_id else None,
+                from_user_id=str(from_user_id) if from_user_id else None,
+                text=text
+            )
+            db.add(log)
+            db.flush()
+
+            # 5) Client/media topilmasa — nothing to do
+            if not client or not ig_media_id:
+                db.commit()
+                continue
+
+            # 6) Qoidaga muvofiq javob tanlash
+            reply_text = choose_reply_for_comment(db, client.id, str(ig_media_id), text)
+            if not reply_text:
+                db.commit()
+                continue
+
+            # 7) (HOZIRCHA MOCK) Private reply jo'natish
+            await send_private_reply_mock(str(comment_id), reply_text)
+
+            log.reply_sent = True
+            log.reply_text = reply_text
+            db.commit()
+
+    return {"status": "ok"}
+
